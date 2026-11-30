@@ -12,7 +12,7 @@ COLORS = {
 RATIOS = ["9:16", "16:9", "1:1", "4:5"]
 
 DEFAULT = dict(accent=(255, 40, 60), accent2=None, ratio="9:16", hd=False, fps=24,
-               theme="card", intro=True, reactive=True, clip=None,
+               theme="card", intro=True, hook=True, sfx=True, reactive=True, clip=None,
                title="", artist="", bg=None)
 
 _COL_RE = re.compile(r"#[0-9a-fA-F]{6}\b|\b(?:%s)\b" % "|".join(COLORS))
@@ -83,8 +83,13 @@ def parse_prompt(cfg, text):
     m = re.search(r"(\d{2})\s*fps|fps\s*[:=]?\s*(\d{2})", low)
     if m:
         cfg["fps"] = max(15, min(30, int(m.group(1) or m.group(2))))
-    if re.search(r"\bpop\b", low): cfg["theme"] = "pop"
+    if re.search(r"\bpop\b|\bbold\b|\bbig\b|\bposter\b|\bmotion\b", low): cfg["theme"] = "bold"
     if re.search(r"\bcard\b|\bspotify\b", low): cfg["theme"] = "card"
+    if re.search(r"\bstory\b|\bstoryline\b|\bpaper\b|\bnotebook\b|\bdiary\b|\bhandwrit", low): cfg["theme"] = "story"
+    if re.search(r"no hook|hook off|skip hook", low): cfg["hook"] = False
+    if re.search(r"hook on", low): cfg["hook"] = True
+    if re.search(r"no sfx|sfx off|no sound ?fx", low): cfg["sfx"] = False
+    if re.search(r"sfx on", low): cfg["sfx"] = True
     if re.search(r"\bhd\b|1080", low): cfg["hd"] = True
     if re.search(r"\bsd\b|720", low): cfg["hd"] = False
     if re.search(r"no intro|intro off|skip intro", low): cfg["intro"] = False
@@ -98,7 +103,7 @@ def build_style(cfg):
     return Style(accent=tuple(cfg["accent"]),
                  accent2=tuple(cfg["accent2"]) if cfg["accent2"] else None,
                  size=size_for(cfg["ratio"], cfg["hd"]), fps=cfg["fps"], theme=cfg["theme"],
-                 intro=cfg["intro"], reactive=cfg["reactive"], clip=cfg["clip"],
+                 intro=cfg["intro"], hook=cfg["hook"], sfx=cfg["sfx"], reactive=cfg["reactive"], clip=cfg["clip"],
                  title=cfg["title"], artist=cfg["artist"], bg_image=cfg["bg"])
 
 
@@ -108,7 +113,10 @@ def summary(cfg):
     clip = "full song" if not cfg["clip"] else \
         f"{int(cfg['clip'][0] // 60)}:{int(cfg['clip'][0] % 60):02d} - {int(cfg['clip'][1] // 60)}:{int(cfg['clip'][1] % 60):02d}"
     bg = "your photo / cover art" if cfg["bg"] else "gradient"
+    names = {"card": "Spotify card", "bold": "Big bold", "story": "Storyline (paper)"}
+    onoff = lambda v: "on" if v else "off"
     return (f"🎨 Color: {col}\n📐 Ratio: {cfg['ratio']} ({w}x{h}{' HD' if cfg['hd'] else ''})\n"
-            f"🎞 FPS: {cfg['fps']}   🖼 Theme: {cfg['theme']}\n"
-            f"🎧 Headphone intro: {'on' if cfg['intro'] else 'off'}   🎵 Beat-reactive: {'on' if cfg['reactive'] else 'off'}\n"
+            f"🎞 FPS: {cfg['fps']}   🖼 Theme: {names.get(cfg['theme'], cfg['theme'])}\n"
+            f"🎧 Intro: {onoff(cfg['intro'])}   🔥 Hook teaser: {onoff(cfg['hook'] and cfg['theme'] != 'story')}   "
+            f"🔊 SFX: {onoff(cfg['sfx'])}   🎵 Beat-reactive: {onoff(cfg['reactive'])}\n"
             f"✂️ Clip: {clip}\n🏷 Title: {cfg['title'] or '-'}   Artist: {cfg['artist'] or '-'}\n🌄 Background: {bg}")

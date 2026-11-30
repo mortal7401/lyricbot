@@ -14,7 +14,7 @@ except ImportError:
 
 from align import align_lyrics
 from config import COLORS, RATIOS, build_style, new_cfg, parse_prompt, size_for, summary
-from render import Cancelled, Scene, audio_duration, extract_cover, ffmpeg_exe, mmss, render_video
+from render import Cancelled, Scene, audio_duration, extract_cover, ffmpeg_exe, mmss, render_video, shrink_video
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 for noisy in ("httpx", "aiohttp.access", "httpcore"):
@@ -73,10 +73,13 @@ def panel_kb(cfg):
             [Btn(ck(cfg["ratio"] == r) + r, callback_data=f"rat:{r}") for r in RATIOS],
             [Btn(ck(cfg["fps"] == f) + f"{f} fps", callback_data=f"fps:{f}") for f in (15, 24, 30)],
             [Btn(ck(cfg["theme"] == "card") + "Spotify card", callback_data="th:card"),
-             Btn(ck(cfg["theme"] == "pop") + "Big pop", callback_data="th:pop"),
-             Btn(ck(cfg["hd"]) + "HD", callback_data="hd")],
-            [Btn(ck(cfg["intro"]) + "🎧 Intro", callback_data="tg:intro"),
-             Btn(ck(cfg["reactive"]) + "🎵 Beat-reactive", callback_data="tg:reactive")],
+             Btn(ck(cfg["theme"] == "bold") + "Big bold", callback_data="th:bold"),
+             Btn(ck(cfg["theme"] == "story") + "Storyline", callback_data="th:story")],
+            [Btn(ck(cfg["hd"]) + "HD", callback_data="hd"),
+             Btn(ck(cfg["hook"]) + "🔥 Hook", callback_data="tg:hook"),
+             Btn(ck(cfg["intro"]) + "🎧 Intro", callback_data="tg:intro"),
+             Btn(ck(cfg["sfx"]) + "🔊 SFX", callback_data="tg:sfx")],
+            [Btn(ck(cfg["reactive"]) + "🎵 Beat-reactive", callback_data="tg:reactive")],
             [Btn("👁 Preview", callback_data="prev"), Btn("▶️ Start", callback_data="go")],
             [Btn("🗑 Reset", callback_data="reset")]]
     return Kb(rows)
@@ -327,19 +330,18 @@ async def run_job(app, chat_id, job, preview=False):
             style = build_style(cfg)
             if style.clip:
                 style.clip = (style.clip[0], min(style.clip[1], job["dur"]))
-            length = (style.clip[1] - style.clip[0]) if style.clip else job["dur"]
-            if length + 3.2 > MAX_SECONDS and not preview:
-                await safe_edit(status, f"Reel would be {int(length)}s; limit is {MAX_SECONDS}s.\n"
+            await safe_edit(status, "🎧 Listening to the song & planning shots...", CANCEL_KB)
+            scene = await asyncio.to_thread(Scene, lines, job["audio"], style)
+            if scene.total > MAX_SECONDS and not preview:
+                await safe_edit(status, f"Reel would be {int(scene.total)}s (with hook + intro); limit is {MAX_SECONDS}s.\n"
                                         "Set a clip, e.g. type: clip 0:30-1:30", None)
                 return
-            await safe_edit(status, "🎨 Preparing scene...", CANCEL_KB)
-            scene = await asyncio.to_thread(Scene, lines, job["audio"], style)
 
             # 2a) preview = 3 still frames
             if preview:
                 imgs = []
-                for k in (0.18, 0.5, 0.82):
-                    im = await asyncio.to_thread(scene.still, scene.clip_len * k)
+                for pt in scene.preview_times():
+                    im = await asyncio.to_thread(scene.frame, pt)
                     b = io.BytesIO(); im.save(b, "JPEG", quality=88); b.seek(0); imgs.append(b)
                 await bot.send_media_group(chat_id, [InputMediaPhoto(i) for i in imgs])
                 note = "" if job.get("mode") == "aligned" else "\n⚠️ Auto-sync failed - lines are spread evenly. Try a vocals-only file."
@@ -374,6 +376,10 @@ async def run_job(app, chat_id, job, preview=False):
 
         # 3) send
         mb = os.path.getsize(out) / 1e6
+        if mb >= 48:
+            await safe_edit(status, "📦 Compressing for Telegram (50 MB limit)...", None)
+            await asyncio.to_thread(shrink_video, out)
+            mb = os.path.getsize(out) / 1e6
         if mb >= 49:
             await safe_edit(status, f"Video is {mb:.0f} MB - above Telegram's 50 MB bot limit.\n"
                                     "Pick SD / 24fps or set a shorter clip, then Start again.", None)
