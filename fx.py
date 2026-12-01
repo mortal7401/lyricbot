@@ -1,14 +1,14 @@
 """Post-processing: camera punch, RGB split, glitch, flash, grain, vignette."""
 import math
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter, ImageOps
 
 
 class Fx:
     def __init__(self, W, H):
         self.W, self.H = W, H
         rng = np.random.RandomState(5)
-        self.grain = [(rng.randn(H, W, 1) * 5).astype(np.int16) for _ in range(6)]
+        self.grain = [(rng.randn(H, W, 1) * 3.2).astype(np.int16) for _ in range(6)]
         yy, xx = np.mgrid[0:H, 0:W]
         r = np.sqrt(((xx - W / 2) / (W / 2)) ** 2 + ((yy - H / 2) / (H / 2)) ** 2) / 1.414
         self.vq = {}
@@ -31,8 +31,31 @@ class Fx:
                   s / zoom, c / zoom, cy - (s * cx + c * cy) / zoom - dy)
         return img.transform((W, H), Image.AFFINE, coeffs, Image.BILINEAR, fillcolor=tuple(fill))
 
+    def whip(self, img, px):
+        """Horizontal motion blur (whip-pan)."""
+        px = int(px)
+        if px < 2:
+            return img
+        arr = np.asarray(img).astype(np.uint16)
+        acc = arr.copy()
+        k = 6
+        for i in range(1, k):
+            acc += np.roll(arr, int(px * i / k), axis=1)
+            acc += np.roll(arr, -int(px * i / k), axis=1)
+        return Image.fromarray((acc // (2 * k - 1)).astype(np.uint8), "RGB")
+
+    def _bloom(self, arr, strength):
+        H, W = arr.shape[:2]
+        sm = Image.fromarray(arr).resize((max(8, W // 4), max(8, H // 4)), Image.BILINEAR)
+        a = np.asarray(sm).astype(np.int16)
+        a = np.clip((a - 150) * 2, 0, 255).astype(np.uint8)
+        b = Image.fromarray(a).filter(ImageFilter.GaussianBlur(5)).resize((W, H), Image.BILINEAR)
+        return np.clip(arr.astype(np.int16) + (np.asarray(b).astype(np.float32) * strength).astype(np.int16), 0, 255).astype(np.uint8)
+
     def post(self, img, n=0, rgb=0, glitch=0.0, flash=0.0, flash_col=(255, 255, 255),
-             grain=True, vig=0.5, scan=False, seed=0):
+             grain=True, vig=0.5, scan=False, seed=0, bloom=0.0, invert=False):
+        if invert:
+            img = ImageOps.invert(img)
         arr = np.asarray(img)
         H, W = arr.shape[:2]
         if rgb >= 1:
@@ -50,6 +73,8 @@ class Fx:
                 arr[y0:y0 + h] = np.roll(arr[y0:y0 + h], sh, axis=1)
             if scan:
                 arr[::3] = (arr[::3].astype(np.uint16) * 215 >> 8).astype(np.uint8)
+        if bloom > 0:
+            arr = self._bloom(np.ascontiguousarray(arr), bloom)
         if vig > 0:
             arr = ((arr.astype(np.uint16) * self._vig(vig)) >> 8).astype(np.uint8)
         if grain:

@@ -32,6 +32,10 @@ class Style:
     hook: bool = True            # hook teaser before the intro
     sfx: bool = True             # whoosh / impact on the intro
     reactive: bool = True
+    outro: bool = True
+    font: str = "auto"
+    wide: str = "60:9"           # player theme only: "60:9" or "16:9"
+    cover_left: bool = False
     clip: tuple = None
     title: str = ""
     artist: str = ""
@@ -112,14 +116,25 @@ def load_font(size):
     return _tt(find_font(), size)
 
 
-@lru_cache(maxsize=32)
+_FONT = {"display": None, "hand": None}
+
+
+def set_fonts(display=None, hand=None):
+    """Override the display / handwriting font for the next render (paths or None)."""
+    _FONT["display"], _FONT["hand"] = display, hand
+
+
+@lru_cache(maxsize=96)
+def _cached(path, size):
+    return _tt(path, size)
+
+
 def load_hand(size):
-    return _tt(find_hand_font(), size)
+    return _cached(_FONT["hand"] or find_hand_font(), size)
 
 
-@lru_cache(maxsize=64)
 def load_display(size):
-    return _tt(find_display_font(), size)
+    return _cached(_FONT["display"] or find_display_font(), size)
 
 
 _DEV = re.compile(r"[\u0900-\u097F]")

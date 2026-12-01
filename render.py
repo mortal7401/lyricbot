@@ -1,5 +1,5 @@
-"""Lyric reel engine v3 - Scene (card / bold / story), hook teaser, headphone intro,
-chunked rendering (cancel + resume)."""
+"""Lyric reel engine v4 - Scene (card / bold / story / wide player), hook teaser, cinematic intro,
+outro, font selection, chunked rendering (cancel + resume)."""
 import glob, hashlib, json, math, os, random, shutil, subprocess
 from bisect import bisect_right
 from dataclasses import asdict
@@ -7,20 +7,23 @@ from dataclasses import asdict
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
-from analysis import NB, analyze
+import fontlib
+from analysis import NB, analyze, analyze_audio, vibe_from
 from common import (Cancelled, Line, Style, audio_duration, ease, extract_cover, ffmpeg_exe,  # noqa: F401
-                    fit_font, glow_sprite, load_font, mix, mmss, perspective_coeffs, wrap_line)
+                    fit_font, font_for, glow_sprite, load_display, load_font, mix, mmss,
+                    perspective_coeffs, set_fonts, wrap_line)
 from fx import Fx
+from sfx import INTRO_THUMPS, build_outro, build_preroll
 from shots import Bold
-from sfx import build_preroll
 from story import Story
+from wide import Wide
 
-CODE_VERSION = "v3"
+CODE_VERSION = "v4"
 CHUNK_SECONDS = 5
 
 
 class Scene:
-    def __init__(self, lines, audio_path, style):
+    def __init__(self, lines, audio_path, style, feats=None):
         s = self.s = style
         self.lines = lines
         self.starts = [l.start for l in lines]
@@ -32,24 +35,42 @@ class Scene:
         if b - a < 1:
             raise ValueError("clip is too short")
         self.t0, self.clip_len = a, b - a
-        self.theme = s.theme if s.theme in ("card", "bold", "story") else "card"
+        self.theme = s.theme if s.theme in ("card", "bold", "story", "wide") else "card"
         self.fx = Fx(W, H)
-        self.an = analyze(audio_path, lines, (a, b), s.reactive)
+        feats = feats or analyze_audio(audio_path, s.reactive)
+        self.an = analyze(audio_path, lines, (a, b), s.reactive, feats)
         self.env, self.kick = self.an.env, self.an.kick
         self.beat_times, self.beat_str = self.an.beat_times, self.an.beat_str
 
+        # ---- font choice (AI "auto" = pick by the song's vibe)
+        lib = fontlib.library()
+        choice = s.font
+        if choice in (None, "", "auto"):
+            vb = vibe_from(feats, "\n".join(" ".join(w for w, _, _ in l.words) for l in lines))
+            sug = fontlib.suggest(vb["vibes"], 1, kinds=("display", "serif", "mono"))
+            choice = sug[0][0] if sug else "Anton"
+        self.font_choice = choice
+        disp = hand = None
+        if choice in lib:
+            if lib[choice]["kind"] == "hand":
+                hand = lib[choice]["path"]
+            else:
+                disp = lib[choice]["path"]
+        set_fonts(disp, hand)
+
         self.hook = self.an.hook if (s.hook and self.theme != "story") else None
         self.pre_hook = (self.hook[1] - self.hook[0]) if self.hook else 0.0
-        self.pre_intro = (3.2 if self.theme == "story" else 2.6) if s.intro else 0.0
+        self.pre_intro = (3.2 if self.theme == "story" else 3.6) if s.intro else 0.0
         self.pre = self.pre_hook + self.pre_intro
-        self.total = self.pre + self.clip_len
+        self.outro_len = 3.4 if s.outro else 0.0
+        self.post_start = self.pre + self.clip_len
+        self.total = self.post_start + self.outro_len
 
         self.acc = s.accent
         self.acc2 = s.accent2 or s.accent
         self.acc_light = mix(self.acc, (255, 255, 255), 0.45)
         white = self.white = (255, 255, 255)
 
-        # card layout
         portrait = H >= W
         self.portrait = portrait
         self.fs = int(base * (0.075 if portrait else 0.08))
@@ -76,6 +97,7 @@ class Scene:
         ImageDraw.Draw(self.card_mask).rounded_rectangle((0, 0, self.cw - 1, self.chh - 1), int(base * 0.045), fill=255)
 
         self.thumb = None
+        self.cover = None
         self.bg = self._make_bg(s.bg_image)
         rnd = random.Random(7)
         c1, c2 = mix(self.acc, white, 0.25), mix(self.acc2 if s.accent2 else self.acc, white, 0.5)
@@ -84,8 +106,11 @@ class Scene:
         self.parts = [dict(x=rnd.random() * W, y=rnd.random() * H, sp=rnd.uniform(18, 70), r=rnd.choice((4, 4, 9, 9, 18)),
                            ph=rnd.random() * 6.28, amp=rnd.uniform(10, 40), fr=rnd.uniform(0.3, 1.1),
                            c=rnd.randint(0, 1), b=rnd.random() * 0.9) for _ in range(70)]
-        self.bold = Bold(self) if self.theme in ("card", "bold") else None
+        self.bold = Bold(self) if self.theme in ("card", "bold", "wide") else None
+        self.wide = Wide(self) if self.theme == "wide" else None
         self.story = Story(self) if self.theme == "story" else None
+        self.hookr = self.wide or self.bold
+        self._leak = glow_sprite(int(base * 0.6), self.acc, 0.5)
 
     # ---------- helpers
     def _make_bg(self, img_path):
@@ -93,6 +118,7 @@ class Scene:
         if img_path and os.path.exists(img_path):
             try:
                 im = Image.open(img_path).convert("RGB")
+                self.cover = im
                 sz = int(self.base * 0.085)
                 self.thumb = ImageOps.fit(im, (sz, sz))
                 bgi = ImageOps.fit(im, (W, H))
@@ -100,7 +126,7 @@ class Scene:
                 bgi = Image.blend(bgi, Image.new("RGB", (W, H), (0, 0, 0)), 0.6)
                 return Image.blend(bgi, Image.new("RGB", (W, H), mix((0, 0, 0), self.acc, 0.5)), 0.18)
             except Exception:
-                self.thumb = None
+                self.thumb = self.cover = None
         top_c, bot_c = (10, 10, 12), mix((10, 10, 12), self.acc2, 0.35)
         g = np.linspace(0, 1, H)[:, None, None]
         return Image.fromarray(np.repeat(np.array(top_c) * (1 - g) + np.array(bot_c) * g, W, axis=1).astype(np.uint8), "RGB")
@@ -124,7 +150,9 @@ class Scene:
         key = (id(line), font.size, int(maxw))
         r = self._rowcache.get(key)
         if r is None:
-            r = self._rowcache[key] = wrap_line([w for w, _, _ in line.words], font, maxw)
+            sz = font.size
+            r = self._rowcache[key] = wrap_line([w for w, _, _ in line.words], font, maxw,
+                                                getlen=lambda w: font_for(w, sz).getlength(w))
         return r
 
     def _particles(self, img, t, ev):
@@ -134,6 +162,11 @@ class Scene:
             x = p["x"] + math.sin(t * p["fr"] + p["ph"]) * p["amp"]
             sp = self.sprites[(p["r"], p["c"], min(2, int(ev * 2.2 + p["b"])))]
             img.paste(sp, (int(x) - p["r"], int(y) - p["r"]), sp)
+
+    def _base_with(self, t, ev):
+        img = self.bg.copy()
+        self._particles(img, t, ev)
+        return img
 
     def _chrome(self, img, ts, song_t, bar_y, fg=(255, 255, 255), dim=(170, 170, 178), track=(70, 70, 75)):
         W, H, base = self.W, self.H, self.base
@@ -154,58 +187,123 @@ class Scene:
         end = mmss(self.t0 + self.clip_len)
         dd.text((self.margin + bw - self.small.getlength(end), bar_y + 16), end, font=self.small, fill=dim)
 
-    # ---------- headphone intro (card / bold)
-    def _intro(self, img, t, ev, kick):
+    # ---------- cinematic intro (card / bold / wide)
+    @staticmethod
+    def _track(d, text, cx, cy, font, track, fill):
+        ws = [font.getlength(ch) for ch in text]
+        x = cx - (sum(ws) + track * (len(text) - 1)) / 2
+        for ch, w in zip(text, ws):
+            d.text((x, cy), ch, font=font, fill=fill, anchor="lm")
+            x += w + track
+
+    def _letterbox(self, img, h):
+        if h >= 1:
+            d = ImageDraw.Draw(img)
+            d.rectangle((0, 0, self.W, h), fill=(0, 0, 0))
+            d.rectangle((0, self.H - h, self.W, self.H), fill=(0, 0, 0))
+
+    def _intro_cine(self, t, n):
         W, H, base = self.W, self.H, self.base
         dur = self.pre_intro
-        a = ease(t / 0.5)
-        if t > dur - 0.4:
-            a *= 1 - ease((t - (dur - 0.4)) / 0.4)
-        A = int(255 * a)
+        ev = 0.3 + 0.5 * ease(t / dur)
+        pulse = sum(math.exp(-((t - th) / 0.08) ** 2) for th in INTRO_THUMPS)
+        img = self._base_with(t + self.pre_hook, ev)
+        fade = ease(t / 0.9)
+        if fade < 1:
+            img = Image.blend(Image.new("RGB", (W, H), (0, 0, 0)), img, 0.12 + 0.88 * fade)
+        p = (t - 0.1) / 2.4                                              # warm light leak sweeping through
+        if 0 < p < 1:
+            r = self._leak.width // 2
+            lk = self._leak.copy()
+            lk.putalpha(lk.getchannel("A").point(lambda v, a=math.sin(math.pi * p) * 0.8: int(v * a)))
+            img.paste(lk, (int(-W * 0.3 + W * 1.4 * p - r), int(H * 0.45 - r)), lk)
+        cx, cy = W / 2, H * (0.40 if H >= W else 0.40)
+        R = base * 0.15 * (1 + 0.06 * pulse)
+        lw = max(3, int(R * 0.16))
         layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         d = ImageDraw.Draw(layer)
-        R = base * 0.17
-        cx, cy = W / 2, H * (0.38 if H >= W else 0.36) + math.sin(t * 3) * R * 0.03
-        lw = max(4, int(R * 0.17))
-        for k in range(3):
-            p = (t * 0.9 + k / 3) % 1
-            rr = R * (0.9 + 0.95 * p)
+        pr = ease(t / 1.0)
+        d.arc((cx - R, cy - R, cx + R, cy + R), 180, 180 + 180 * pr, fill=(255, 255, 255, 255), width=lw)
+        if pr > 0.55:
+            q = ease((pr - 0.55) / 0.45)
+            cwid, chh = R * 0.52 * q, R * 1.0 * q
+            for sx in (-1, 1):
+                x = cx + sx * R
+                d.rounded_rectangle((x - cwid / 2, cy - chh * 0.1, x + cwid / 2, cy + chh * 0.9), radius=max(2, cwid * 0.35),
+                                    fill=self.acc + (255,), outline=(255, 255, 255, 255), width=max(2, lw // 2))
+        for k in range(3):                                               # heartbeat rings
+            pp = (t * 0.9 + k / 3) % 1
+            rr = R * (0.9 + 0.95 * pp)
             d.ellipse((cx - rr, cy - rr + R * 0.25, cx + rr, cy + rr + R * 0.25),
-                      outline=self.acc + (int(150 * (1 - p) * a),), width=max(2, lw // 3))
-        Rr = R * (1 + 0.05 * kick)
-        d.arc((cx - Rr, cy - Rr, cx + Rr, cy + Rr), 180, 360, fill=(255, 255, 255, A), width=lw)
-        cwid, chh = Rr * 0.52, Rr * 1.0
-        for sx in (-1, 1):
-            x = cx + sx * Rr
-            d.rounded_rectangle((x - cwid / 2, cy - chh * 0.1, x + cwid / 2, cy + chh * 0.9), radius=cwid * 0.35,
-                                fill=self.acc + (A,), outline=(255, 255, 255, A), width=max(3, lw // 2))
-        f1 = fit_font("USE HEADPHONES", W * 0.88, int(base * 0.085))
-        d.text((W / 2, cy + R * 1.75), "USE HEADPHONES", font=f1, fill=(255, 255, 255, A), anchor="mm")
-        d.text((W / 2, cy + R * 1.75 + f1.size * 1.15), "for the best experience", font=self.sfont,
-               fill=(200, 200, 210, int(A * 0.9)), anchor="mm")
-        if self.s.title:
-            ft = fit_font(self.s.title, W * 0.86, int(base * 0.05))
-            d.text((W / 2, cy + R * 1.75 + f1.size * 1.15 + self.sfont.size * 2.4), self.s.title,
-                   font=ft, fill=self.acc_light + (int(A * 0.95),), anchor="mm")
+                      outline=self.acc + (int(110 * (1 - pp) * fade),), width=max(2, lw // 3))
+        g = layer.resize((max(8, W // 4), max(8, H // 4))).filter(ImageFilter.GaussianBlur(4)).resize((W, H), Image.BILINEAR)
+        img.paste(g, (0, 0), g)
         img.paste(layer, (0, 0), layer)
+        sp, fs_ = ease((t - 0.35) / 0.9), 1 - ease((t - 1.2) / 0.8)      # anamorphic streak
+        L = int(W * 0.95 * sp)
+        if L > 4 and fs_ > 0:
+            hh = max(3, int(base * 0.007))
+            a = ((1 - np.abs(np.linspace(-1, 1, L))) ** 2 * 255 * fs_).astype(np.uint8)
+            img.paste(self.acc_light, (int(cx - L / 2), int(cy - hh / 2), int(cx - L / 2) + L, int(cy - hh / 2) + hh),
+                      Image.fromarray(np.tile(a, (hh, 1)), "L"))
+        tl = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        td = ImageDraw.Draw(tl)
+        ty = cy + R * 1.9
+        a1 = ease((t - 0.9) / 0.8) * (1 - ease((t - (dur - 0.4)) / 0.4))
+        f1 = load_display(int(base * 0.052))
+        self._track(td, "USE HEADPHONES", cx, ty, f1, base * (0.05 - 0.03 * ease((t - 0.9) / 1.4)), (255, 255, 255, int(255 * a1)))
+        a2 = ease((t - 1.6) / 0.7) * (1 - ease((t - (dur - 0.4)) / 0.4))
+        self._track(td, "FOR THE BEST EXPERIENCE", cx, ty + f1.size * 1.2, load_font(max(10, int(base * 0.026))),
+                    base * 0.012, (200, 200, 212, int(230 * a2)))
+        a3 = ease((t - 2.2) / 0.7) * (1 - ease((t - (dur - 0.4)) / 0.4))
+        if self.s.title:
+            self._track(td, self.s.title.upper()[:30], cx, ty + f1.size * 2.5, load_display(int(base * 0.04)), base * 0.02,
+                        self.acc_light + (int(255 * a3),))
+            if self.s.artist:
+                self._track(td, self.s.artist.upper()[:30], cx, ty + f1.size * 3.4, load_font(max(10, int(base * 0.026))),
+                            base * 0.014, (170, 170, 182, int(220 * a3)))
+        img.paste(tl, (0, 0), tl)
+        self._letterbox(img, int(H * 0.10 * ease(t / 0.6)))
+        img = self.fx.camera(img, 1.0 + 0.06 * (t / dur), 0, 0, 0, (0, 0, 0))
+        flash = ease((t - (dur - 0.12)) / 0.12) * 0.85 if t > dur - 0.12 else 0.0
+        return self.fx.post(img, n=n, flash=flash, vig=0.65, bloom=0.55)
 
     def _intro_frame(self, t, n):
-        dur = self.pre_intro
         if self.theme == "story":
-            return self.story.intro(t, dur)
-        ev = 0.3 + 0.5 * ease(t / dur)
-        kick = max(0.0, math.sin(t * 6.5)) ** 10 * 0.8
-        img = self._base_with(t + self.pre_hook, ev)
-        self._intro(img, t, ev, kick)
-        glitch = 0.8 if t < 0.22 else (0.5 * kick)
-        flash = ease((t - (dur - 0.12)) / 0.12) * 0.85 if t > dur - 0.12 else 0.0
-        return self.fx.post(img, n=n, rgb=int(round(self.base * 0.004 * (1 + 2 * kick))) if glitch else 0,
-                            glitch=glitch, flash=flash, vig=0.5, scan=glitch > 0.3, seed=n)
+            return self.story.intro(t, self.pre_intro)
+        return self._intro_cine(t, n)
 
-    def _base_with(self, t, ev):
-        img = self.bg.copy()
-        self._particles(img, t, ev)
-        return img
+    # ---------- outro (end card + slow fade)
+    def _outro_frame(self, t, n):
+        dur = self.outro_len
+        if self.theme == "story":
+            return self.story.outro(t, dur)
+        W, H, base = self.W, self.H, self.base
+        img = self._song_frame(self.t0 + self.clip_len - 0.04, self.clip_len, n)
+        p = ease(t / dur)
+        img = Image.blend(img, Image.new("RGB", (W, H), (0, 0, 0)), 0.2 + 0.55 * p)
+        sm = img.resize((max(8, W // 6), max(8, H // 6)), Image.BILINEAR).resize((W, H), Image.BILINEAR)
+        img = Image.blend(img, sm, min(1.0, p * 1.3))
+        img = self.fx.camera(img, 1.0 + 0.07 * p, 0, 0, 0, (0, 0, 0))
+        tl = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        td = ImageDraw.Draw(tl)
+        a = ease((t - 0.5) / 0.8) * (1 - ease((t - (dur - 0.9)) / 0.7))
+        cx, cy = W / 2, H * 0.47
+        title = (self.s.title or "THANK YOU").upper()[:30]
+        f = load_display(int(base * 0.07))
+        self._track(td, title, cx, cy, f, base * (0.03 - 0.012 * ease((t - 0.5) / 1.6)), (255, 255, 255, int(255 * a)))
+        L = int(W * 0.30 * ease((t - 0.8) / 0.8))
+        if L > 2:
+            td.line((cx - L / 2, cy + f.size * 0.9, cx + L / 2, cy + f.size * 0.9), fill=self.acc_light + (int(230 * a),), width=max(2, int(base * 0.004)))
+        if self.s.artist:
+            self._track(td, self.s.artist.upper()[:30], cx, cy + f.size * 1.6, load_font(max(10, int(base * 0.032))),
+                        base * 0.018, (190, 190, 202, int(230 * a)))
+        img.paste(tl, (0, 0), tl)
+        self._letterbox(img, int(H * 0.10 * ease(t / 0.5)))
+        f_out = ease((t - (dur - 0.9)) / 0.9)
+        if f_out > 0:
+            img = Image.blend(img, Image.new("RGB", (W, H), (0, 0, 0)), f_out)
+        return self.fx.post(img, n=n, vig=0.6, bloom=0.3)
 
     # ---------- card
     def _card(self, img, song_t, kick):
@@ -230,7 +328,7 @@ class Scene:
                     w, s_, _ = ln.words[wi]
                     col = self.dim_past if j < i else self.dim_future if j > i else \
                         mix(self.dim_future, self.white, max(0, min(1, (song_t - s_) / 0.15)))
-                    d.text((self.pad + x, y), w, font=self.font, fill=col + (255,))
+                    d.text((self.pad + x, y), w, font=font_for(w, self.fs), fill=col + (255,))
         layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         layer.paste(card, (self.margin, self.ctop), self.card_mask)
         tilt = 0.00010 * math.sin(song_t * 0.55)
@@ -259,14 +357,25 @@ class Scene:
             glitch, flash = 0.7, max(flash, 0.3 * (1 - u / 0.16))
         img = self.fx.camera(img, 1.0 + 0.02 * kick + (0.04 * math.exp(-u / 0.12) if glitch else 0), 0, 0, 0, (10, 10, 12))
         return self.fx.post(img, n=n, rgb=int(round(self.base * 0.003 * (1 + kick))) if glitch else 0,
-                            glitch=glitch, flash=flash, vig=0.45, seed=n)
+                            glitch=glitch, flash=flash, vig=0.45, seed=n, bloom=0.35)
 
     # ---------- public
+    def _song_frame(self, song_t, ts, n):
+        if self.theme == "story":
+            return self.story.frame(song_t, ts, n)
+        if self.theme == "bold":
+            return self.bold.frame(song_t, ts, 1.0, n)
+        if self.theme == "wide":
+            return self.wide.frame(song_t, ts, 1.0, n)
+        return self._card_frame(song_t, ts, n)
+
     def frame(self, t, n=None):
         n = int(t * self.s.fps) if n is None else n
+        if t >= self.post_start and self.outro_len > 0:
+            return self._outro_frame(min(t - self.post_start, self.outro_len), n)
         if t < self.pre_hook:
             ts = (self.hook[0] - self.t0) + t
-            img = self.bold.frame(self.hook[0] + t, ts, 1.5, n)
+            img = self.hookr.frame(self.hook[0] + t, ts, 1.5, n)
             r = self.pre_hook - 0.12
             if t > r:
                 img = Image.blend(img, Image.new("RGB", img.size, (255, 255, 255)), min(1.0, (t - r) / 0.12))
@@ -275,23 +384,21 @@ class Scene:
         if t2 < self.pre_intro:
             return self._intro_frame(t2, n)
         ts = t2 - self.pre_intro
-        song_t = self.t0 + ts
-        if self.theme == "story":
-            return self.story.frame(song_t, ts, n)
-        if self.theme == "bold":
-            return self.bold.frame(song_t, ts, 1.0, n)
-        return self._card_frame(song_t, ts, n)
+        return self._song_frame(self.t0 + ts, ts, n)
 
     def preview_times(self):
         out = [self.pre_hook * 0.55] if self.pre_hook else []
         if self.pre_intro:
-            out.append(self.pre_hook + self.pre_intro * 0.62)
-        return out + [self.pre + self.clip_len * f for f in (0.2, 0.5, 0.8)]
+            out.append(self.pre_hook + self.pre_intro * 0.78)
+        out += [self.pre + self.clip_len * f for f in (0.2, 0.5, 0.8)]
+        if self.outro_len:
+            out.append(self.post_start + self.outro_len * 0.55)
+        return out
 
 
 # ---------------- video ----------------
 def _signature(scene):
-    data = json.dumps([CODE_VERSION, asdict(scene.s), [l.words for l in scene.lines], scene.total], default=str)
+    data = json.dumps([CODE_VERSION, asdict(scene.s), [l.words for l in scene.lines], scene.total, scene.font_choice], default=str)
     return hashlib.md5(data.encode()).hexdigest()
 
 
@@ -348,20 +455,26 @@ def render_video(scene, audio_path, out_path, workdir, progress=None, cancel=Non
     with open(lst, "w") as fh:
         for ci in range(n_chunks):
             fh.write("file '" + os.path.join(cdir, f"c{ci:04d}.mp4").replace("\\", "/") + "'\n")
-    fade = f"afade=t=out:st={max(0, scene.total - 1.2):.2f}:d=1.2"
-    base_cmd = [ffmpeg_exe(), "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", lst]
+    # ----- audio: [intro/hook pre-roll] + song + [outro tail]
+    inputs, first = [], 0.0
     if scene.pre > 0:
         wav = os.path.join(workdir, "pre.wav")
         _, first = build_preroll(audio_path, wav, scene.hook, scene.pre_intro, scene.t0, scene.clip_len, s.sfx)
-        fmt = "aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo"
-        cmd = base_cmd + ["-i", wav, "-ss", f"{scene.t0 + first:.3f}", "-t", f"{max(0.1, scene.clip_len - first):.3f}",
-                          "-i", audio_path, "-filter_complex",
-                          f"[1:a]{fmt}[a0];[2:a]{fmt}[a1];[a0][a1]concat=n=2:v=0:a=1,{fade}[a]",
-                          "-map", "0:v", "-map", "[a]"]
-    else:
-        cmd = base_cmd + ["-ss", f"{scene.t0:.3f}", "-t", f"{scene.clip_len:.3f}", "-i", audio_path,
-                          "-map", "0:v", "-map", "1:a", "-af", fade]
-    cmd += ["-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-t", f"{scene.total:.3f}", "-movflags", "+faststart", out_path]
+        inputs.append(["-i", wav])
+    inputs.append(["-ss", f"{scene.t0 + first:.3f}", "-t", f"{max(0.1, scene.clip_len - first):.3f}", "-i", audio_path])
+    if scene.outro_len > 0:
+        post = os.path.join(workdir, "post.wav")
+        build_outro(audio_path, scene.t0 + scene.clip_len, post, scene.outro_len, s.sfx)
+        inputs.append(["-i", post])
+    fmt = "aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo"
+    chain = "".join(f"[{k + 1}:a]{fmt}[a{k}];" for k in range(len(inputs)))
+    chain += "".join(f"[a{k}]" for k in range(len(inputs)))
+    chain += f"concat=n={len(inputs)}:v=0:a=1,afade=t=out:st={max(0, scene.total - 1.0):.2f}:d=1.0[a]"
+    cmd = [ffmpeg_exe(), "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", lst]
+    for inp in inputs:
+        cmd += inp
+    cmd += ["-filter_complex", chain, "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+            "-t", f"{scene.total:.3f}", "-movflags", "+faststart", out_path]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         raise RuntimeError("ffmpeg mux failed: " + r.stderr[-300:])

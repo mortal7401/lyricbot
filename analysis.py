@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 from common import ffmpeg_exe
+from icons import TINT, find_kw
 
 NB = 24
 SR = 16000
@@ -84,11 +85,16 @@ class Analysis:
     hook: tuple          # (a, b, first_line, last_line) or None
 
 
-def analyze(audio_path, lines, clip, reactive=True):
+def analyze_audio(audio_path, reactive=True):
+    """(env, kick, bands, beats) - the slow part, can be cached."""
     x = decode(audio_path) if reactive else np.zeros(0, np.float32)
     env, kick = _loudness(x)
     bands = _spectrum(x) if reactive else np.zeros((30, NB), np.float32)
-    beats = _beats(kick)
+    return env, kick, bands, _beats(kick)
+
+
+def analyze(audio_path, lines, clip, reactive=True, feats=None):
+    env, kick, bands, beats = feats or analyze_audio(audio_path, reactive)
 
     # ----- per line features
     norms = [_norm(" ".join(w for w, _, _ in l.words)) for l in lines]
@@ -109,6 +115,7 @@ def analyze(audio_path, lines, clip, reactive=True):
                        peak=float(seg.max()) if len(seg) else 0.0,
                        kdens=float(kk.mean()) if len(kk) else 0.0,
                        repeat=counts[gid[i]], adlib=txt.startswith("(") and txt.endswith(")"),
+                       kw=find_kw([w for w, _, _ in l.words]),
                        gap_before=(l.start - lines[i - 1].end) if i else 99.0))
     es = np.array([d["energy"] for d in li]) if li else np.zeros(1)
     for d in li:
@@ -123,6 +130,7 @@ def analyze(audio_path, lines, clip, reactive=True):
             cur += 1; start = i
         sec.append(cur)
     for i, d in enumerate(li):
+        d["tint"] = TINT.get(d["kw"]) if d["kw"] else None
         d["section"] = sec[i]
         d["sec_first"] = (i == 0 or sec[i] != sec[i - 1])
     return Analysis(env, kick, bands, [b[0] for b in beats], [b[1] for b in beats], li,
@@ -148,3 +156,68 @@ def _pick_hook(lines, li, clip):
         i1 += 1; b = lines[i1].end + 0.25
     b = min(b, a + 7.0)
     return (max(a, ca), b, best, i1)
+
+
+# ---------------- vibe (for font suggestion) ----------------
+_KW = {
+    "aggressive": ["dushman", "jung", "war", "badla", "khatarnak", "aag", "fire", "danger", "attack", "gussa", "tod", "maar"],
+    "street": ["yo", "sauda", "dhandha", "game", "block", "gali", "street", "hood", "paisa", "bhai", "gang", "rap", "swag"],
+    "party": ["party", "dance", "nach", "dj", "club", "baby", "tonight", "masti", "dhol", "drinks", "pub"],
+    "romantic": ["love", "dil", "pyar", "pyaar", "ishq", "mohabbat", "tera", "meri", "jaan", "sanam", "kiss"],
+    "sad": ["judai", "aansu", "tanha", "yaad", "dard", "alone", "tears", "broken", "dukh", "bewafa", "rona"],
+    "royal": ["raja", "king", "badshah", "taj", "empire", "queen", "rani", "shehenshah", "crown", "takht"],
+    "raw": ["dark", "underground", "ground", "shadow", "andhera", "blood", "khoon", "raat", "ghost"],
+}
+
+
+def vibe_from(feats, lyrics):
+    env, kick, bands, beats = feats
+    bt = np.array([b[0] for b in beats])
+    bpm = 110.0
+    if len(bt) > 8:
+        bpm = 60.0 / max(0.2, float(np.median(np.diff(bt))))
+        while bpm < 70: bpm *= 2
+        while bpm > 180: bpm /= 2
+    energy, kd = float(env.mean()), float(kick.mean())
+    prof = bands.mean(0) if len(bands) else np.ones(NB)
+    cent = float((prof * np.arange(NB)).sum() / (prof.sum() + 1e-6) / NB)
+    bass = float(bands[:, :6].mean()) if len(bands) else 0.3
+    words = re.findall(r"[a-zA-Z\u0900-\u097F']+", lyrics.lower())
+    ln = [l for l in lyrics.splitlines() if l.strip()]
+    short = sum(1 for l in ln if len(l.split()) <= 4) / max(1, len(ln))
+    kw = {k: min(1.0, sum(w in set(v) for w in words) / 3) for k, v in _KW.items()}
+    tempo = min(1, max(0, (bpm - 70) / 110))
+    v = dict(
+        aggressive=0.5 * energy + 0.8 * kd * 3 + 0.3 * tempo + 0.25 * kw["aggressive"],
+        street=0.4 * bass + 0.3 * energy + 0.4 * short + 0.3 * kw["street"],
+        party=0.5 * tempo + 0.4 * cent + 0.3 * kw["party"],
+        romantic=0.6 * (1 - energy) + 0.3 * (1 - tempo) + 0.5 * kw["romantic"],
+        sad=0.5 * (1 - energy) + 0.3 * (1 - cent) + 0.5 * kw["sad"],
+        calm=0.6 * (1 - energy) + 0.3 * (1 - tempo) + 0.2 * (1 - kd),
+        royal=0.5 * kw["royal"] + 0.2 * float(env.std()),
+        raw=0.4 * (1 - cent) + 0.3 * energy + 0.3 * kw["raw"],
+        modern=0.35, playful=0.2 + 0.3 * cent)
+    dev = len(re.findall(r"[\u0900-\u097F]", lyrics)) > len(lyrics) * 0.25
+    return dict(vibes=v, bpm=round(bpm), energy=round(energy, 2), devanagari=dev)
+
+
+# ---------------- smart clip ----------------
+def best_clip(feats, lines, length, total):
+    """Pick the most energetic, chorus-heavy window of ~length seconds, aligned to lyric lines."""
+    env = feats[0]
+    norms = [_norm(" ".join(w for w, _, _ in l.words)) for l in lines]
+    rep = [sum(1 for m in norms if difflib.SequenceMatcher(None, n, m).ratio() >= 0.8) for n in norms]
+    best, bs = None, -1
+    for i, l in enumerate(lines):
+        a = max(0.0, l.start - 0.25)
+        b = min(total, a + length)
+        if b - a < min(length, total) * 0.6:
+            continue
+        inside = [j for j, m in enumerate(lines) if m.start >= a and m.end <= b]
+        if not inside:
+            continue
+        seg = env[int(a * 100):int(b * 100)]
+        sc = (float(seg.mean()) if len(seg) else 0) + 0.35 * sum(1 for j in inside if rep[j] >= 2) / len(inside)
+        if sc > bs:
+            best, bs = (a, min(total, lines[inside[-1]].end + 0.5)), sc
+    return best or (0.0, min(total, float(length)))
