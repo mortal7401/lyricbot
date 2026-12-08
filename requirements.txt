@@ -5,3 +5,5 @@ numpy>=1.26
 imageio-ffmpeg>=0.5
 stable-ts>=2.17
 python-dotenv>=1.0
+yt-dlp
+opencv-python-headless

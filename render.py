@@ -12,13 +12,16 @@ from analysis import NB, analyze, analyze_audio, vibe_from
 from common import (Cancelled, Line, Style, audio_duration, ease, extract_cover, ffmpeg_exe,  # noqa: F401
                     fit_font, font_for, glow_sprite, load_display, load_font, mix, mmss,
                     perspective_coeffs, set_fonts, wrap_line)
+import palettes
 from fx import Fx
-from sfx import INTRO_THUMPS, build_outro, build_preroll
+from mg import MotionGraphics
+from persp import Persp
+from sfx import INTRO_THUMPS, PACKS, build_outro, build_preroll, suggest_pack
 from shots import Bold
 from story import Story
 from wide import Wide
 
-CODE_VERSION = "v4"
+CODE_VERSION = "v6"
 CHUNK_SECONDS = 5
 
 
@@ -35,7 +38,7 @@ class Scene:
         if b - a < 1:
             raise ValueError("clip is too short")
         self.t0, self.clip_len = a, b - a
-        self.theme = s.theme if s.theme in ("card", "bold", "story", "wide") else "card"
+        self.theme = s.theme if s.theme in ("card", "bold", "story", "wide", "persp") else "card"
         self.fx = Fx(W, H)
         feats = feats or analyze_audio(audio_path, s.reactive)
         self.an = analyze(audio_path, lines, (a, b), s.reactive, feats)
@@ -45,8 +48,10 @@ class Scene:
         # ---- font choice (AI "auto" = pick by the song's vibe)
         lib = fontlib.library()
         choice = s.font
+        vb = vibe_from(feats, "\n".join(" ".join(w for w, _, _ in l.words) for l in lines))
+        self.vibe = vb
+        self.sfx_pack = s.sfx_pack if s.sfx_pack in PACKS else (suggest_pack(vb["vibes"], 1) or [("cinematic",)])[0][0]
         if choice in (None, "", "auto"):
-            vb = vibe_from(feats, "\n".join(" ".join(w for w, _, _ in l.words) for l in lines))
             sug = fontlib.suggest(vb["vibes"], 1, kinds=("display", "serif", "mono"))
             choice = sug[0][0] if sug else "Anton"
         self.font_choice = choice
@@ -87,6 +92,10 @@ class Scene:
         self.inner_w = self.cw - 2 * self.pad
         self._rowcache = {}
         card_a, card_b = mix(self.acc, (0, 0, 0), 0.30), mix(self.acc2, (0, 0, 0), 0.38)
+        if s.grad:
+            g0, g1 = s.grad[0], s.grad[-1]
+            card_a = mix(g0, (0, 0, 0), 0.35 + 0.4 * palettes.lum(g0))
+            card_b = mix(g1, (0, 0, 0), 0.35 + 0.4 * palettes.lum(g1))
         mid = mix(card_a, card_b, 0.5)
         self.dim_future = mix(mid, (0, 0, 0), 0.45)
         self.dim_past = mix(white, mid, 0.55)
@@ -106,10 +115,12 @@ class Scene:
         self.parts = [dict(x=rnd.random() * W, y=rnd.random() * H, sp=rnd.uniform(18, 70), r=rnd.choice((4, 4, 9, 9, 18)),
                            ph=rnd.random() * 6.28, amp=rnd.uniform(10, 40), fr=rnd.uniform(0.3, 1.1),
                            c=rnd.randint(0, 1), b=rnd.random() * 0.9) for _ in range(70)]
-        self.bold = Bold(self) if self.theme in ("card", "bold", "wide") else None
+        self.mg = MotionGraphics(W, H, self.acc, self.acc2, self.acc_light)
+        self.bold = Bold(self) if self.theme in ("card", "bold", "wide", "persp") else None
         self.wide = Wide(self) if self.theme == "wide" else None
+        self.persp = Persp(self) if self.theme == "persp" else None
         self.story = Story(self) if self.theme == "story" else None
-        self.hookr = self.wide or self.bold
+        self.hookr = self.wide or self.persp or self.bold
         self._leak = glow_sprite(int(base * 0.6), self.acc, 0.5)
 
     # ---------- helpers
@@ -127,6 +138,8 @@ class Scene:
                 return Image.blend(bgi, Image.new("RGB", (W, H), mix((0, 0, 0), self.acc, 0.5)), 0.18)
             except Exception:
                 self.thumb = self.cover = None
+        if self.s.grad:
+            return palettes.gradient_image(W, H, list(self.s.grad), palettes.auto_scrim(self.s.grad))
         top_c, bot_c = (10, 10, 12), mix((10, 10, 12), self.acc2, 0.35)
         g = np.linspace(0, 1, H)[:, None, None]
         return Image.fromarray(np.repeat(np.array(top_c) * (1 - g) + np.array(bot_c) * g, W, axis=1).astype(np.uint8), "RGB")
@@ -208,6 +221,7 @@ class Scene:
         ev = 0.3 + 0.5 * ease(t / dur)
         pulse = sum(math.exp(-((t - th) / 0.08) ** 2) for th in INTRO_THUMPS)
         img = self._base_with(t + self.pre_hook, ev)
+        self.mg.draw(img, t, ev, kick, [], [], min(1, self.s.mg))
         fade = ease(t / 0.9)
         if fade < 1:
             img = Image.blend(Image.new("RGB", (W, H), (0, 0, 0)), img, 0.12 + 0.88 * fade)
@@ -343,6 +357,7 @@ class Scene:
             return self.bold.frame(song_t, ts, 1.0, n)                   # hook cut-scene
         ev, kick = self._e(song_t)
         img = self._base_with(song_t, ev)
+        self.mg.draw(img, song_t, ev, kick, self.beat_times, self.beat_str, self.s.mg)
         dk = self.bold.styles["dark"]
         self.bold.rings(img, song_t, dk, 0.8)
         if self.portrait:
@@ -367,6 +382,8 @@ class Scene:
             return self.bold.frame(song_t, ts, 1.0, n)
         if self.theme == "wide":
             return self.wide.frame(song_t, ts, 1.0, n)
+        if self.theme == "persp":
+            return self.persp.frame(song_t, ts, 1.0, n)
         return self._card_frame(song_t, ts, n)
 
     def frame(self, t, n=None):
@@ -398,14 +415,54 @@ class Scene:
 
 # ---------------- video ----------------
 def _signature(scene):
-    data = json.dumps([CODE_VERSION, asdict(scene.s), [l.words for l in scene.lines], scene.total, scene.font_choice], default=str)
+    data = json.dumps([CODE_VERSION, asdict(scene.s), [l.words for l in scene.lines], scene.total, scene.font_choice, getattr(scene, "sfx_pack", "")], default=str)
     return hashlib.md5(data.encode()).hexdigest()
 
 
-def render_video(scene, audio_path, out_path, workdir, progress=None, cancel=None):
-    """Chunked render: finished 5 s chunks are kept so Resume continues after a cancel."""
+_SCENE = _COUNTER = _STOP = None
+
+
+def _enc_cmd(W, H, fps, crf, out, threads=2):
+    return [ffmpeg_exe(), "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}",
+            "-r", str(fps), "-i", "-", "-c:v", "libx264", "-preset", "veryfast", "-threads", str(threads),
+            "-crf", str(crf), "-pix_fmt", "yuv420p", "-r", str(fps), out]
+
+
+def _render_chunk(job):
+    """Render one 5 s chunk (runs in the main process or in a forked worker)."""
+    ci, f0, f1, part, final = job
+    scene, counter, cancel_ev = _SCENE, _COUNTER, _STOP
     s = scene.s
     W, H, fps = scene.W, scene.H, s.fps
+    proc = subprocess.Popen(_enc_cmd(W, H, fps, s.crf, part), stdin=subprocess.PIPE)
+    try:
+        for n in range(f0, f1):
+            if cancel_ev.is_set():
+                raise Cancelled()
+            proc.stdin.write(scene.frame(n / fps, n).tobytes())
+            with counter.get_lock():
+                counter.value += 1
+        proc.stdin.close()
+        proc.wait()
+        if proc.returncode != 0:
+            raise RuntimeError("ffmpeg failed while encoding")
+        os.replace(part, final)
+        return ci
+    except BaseException:
+        try: proc.kill()
+        except Exception: pass
+        try: os.remove(part)
+        except Exception: pass
+        raise
+
+
+def render_video(scene, audio_path, out_path, workdir, progress=None, cancel=None):
+    """Chunked + parallel render. Finished 5 s chunks are kept so Resume continues after a cancel.
+    Uses every CPU core (set RENDER_WORKERS to override) on Linux/macOS; sequential on Windows."""
+    global _SCENE, _COUNTER, _STOP
+    import multiprocessing as mp, threading as _th
+    s = scene.s
+    fps = s.fps
     total = int(scene.total * fps)
     cf = fps * CHUNK_SECONDS
     n_chunks = math.ceil(total / cf)
@@ -417,39 +474,65 @@ def render_video(scene, audio_path, out_path, workdir, progress=None, cancel=Non
             os.remove(f)
         open(sigf, "w").write(sig)
 
-    done = skipped = 0
+    skipped, todo = 0, []
     for ci in range(n_chunks):
         f0, f1 = ci * cf, min(total, (ci + 1) * cf)
         final = os.path.join(cdir, f"c{ci:04d}.mp4")
         if os.path.exists(final):
-            done += f1 - f0; skipped += f1 - f0
-            if progress:
-                progress(done, total, skipped)
-            continue
-        part = os.path.join(cdir, f"c{ci:04d}.part.mp4")
-        cmd = [ffmpeg_exe(), "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}",
-               "-r", str(fps), "-i", "-", "-c:v", "libx264", "-preset", "veryfast", "-crf", str(s.crf),
-               "-pix_fmt", "yuv420p", "-r", str(fps), part]
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+            skipped += f1 - f0
+        else:
+            todo.append((ci, f0, f1, os.path.join(cdir, f"c{ci:04d}.part.mp4"), final))
+    if progress:
+        progress(skipped, total, skipped)
+
+    workers = int(os.getenv("RENDER_WORKERS", "0") or 0) or (os.cpu_count() or 1)
+    workers = max(1, min(workers, 8, len(todo) or 1))
+    can_fork = "fork" in mp.get_all_start_methods() and os.name != "nt"
+    _SCENE = scene
+    if workers > 1 and can_fork:
+        ctx = mp.get_context("fork")
+        counter, stop = ctx.Value("i", 0), ctx.Event()
+        _COUNTER, _STOP = counter, stop                      # inherited by the forked workers
+        pool = ctx.Pool(workers)
+        res = pool.map_async(_render_chunk, todo, chunksize=1)
         try:
-            for n in range(f0, f1):
+            while not res.ready():
+                if cancel is not None and cancel.is_set():
+                    stop.set()
+                if progress:
+                    progress(skipped + counter.value, total, skipped)
+                res.wait(0.25)
+            pool.close()
+            try:
+                res.get()
+            except Cancelled:
+                raise
+            except Exception as e:
                 if cancel is not None and cancel.is_set():
                     raise Cancelled()
-                proc.stdin.write(scene.frame(n / fps, n).tobytes())
-                done += 1
-                if progress:
-                    progress(done, total, skipped)
-            proc.stdin.close()
-            proc.wait()
-            if proc.returncode != 0:
-                raise RuntimeError("ffmpeg failed while encoding")
-            os.replace(part, final)
+                raise
         except BaseException:
-            try: proc.kill()
-            except Exception: pass
-            try: os.remove(part)
-            except Exception: pass
+            pool.terminate()
+            for f in glob.glob(os.path.join(cdir, "*.part.mp4")):
+                try: os.remove(f)
+                except Exception: pass
             raise
+        finally:
+            pool.join()
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+        if progress:
+            progress(total, total, skipped)
+    else:
+        class _C:                                           # thread-safe counter shim for the sequential path
+            def __init__(self): self.value, self._l = 0, _th.Lock()
+            def get_lock(self): return self._l
+        counter = _COUNTER = _C()
+        _STOP = cancel if cancel is not None else _th.Event()
+        for t in todo:
+            _render_chunk(t)
+            if progress:
+                progress(skipped + counter.value, total, skipped)
 
     lst = os.path.join(cdir, "list.txt")
     with open(lst, "w") as fh:
@@ -459,12 +542,12 @@ def render_video(scene, audio_path, out_path, workdir, progress=None, cancel=Non
     inputs, first = [], 0.0
     if scene.pre > 0:
         wav = os.path.join(workdir, "pre.wav")
-        _, first = build_preroll(audio_path, wav, scene.hook, scene.pre_intro, scene.t0, scene.clip_len, s.sfx)
+        _, first = build_preroll(audio_path, wav, scene.hook, scene.pre_intro, scene.t0, scene.clip_len, s.sfx, scene.sfx_pack)
         inputs.append(["-i", wav])
     inputs.append(["-ss", f"{scene.t0 + first:.3f}", "-t", f"{max(0.1, scene.clip_len - first):.3f}", "-i", audio_path])
     if scene.outro_len > 0:
         post = os.path.join(workdir, "post.wav")
-        build_outro(audio_path, scene.t0 + scene.clip_len, post, scene.outro_len, s.sfx)
+        build_outro(audio_path, scene.t0 + scene.clip_len, post, scene.outro_len, s.sfx, scene.sfx_pack)
         inputs.append(["-i", post])
     fmt = "aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo"
     chain = "".join(f"[{k + 1}:a]{fmt}[a{k}];" for k in range(len(inputs)))

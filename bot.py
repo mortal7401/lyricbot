@@ -1,4 +1,4 @@
-import asyncio, io, logging, os, re, shutil, tempfile, threading, time
+import asyncio, io, logging, os, re, secrets, shutil, tempfile, threading, time, uuid
 from pathlib import Path
 
 from aiohttp import web
@@ -12,7 +12,8 @@ try:
 except ImportError:
     pass
 
-import fontlib, history
+import fontlib, history, palettes, sfx, sfx_ui, edit_bot
+import align as align_mod
 from align import align_lyrics
 from analysis import analyze_audio, best_clip, vibe_from
 from config import COLORS, RATIOS, THEME_NAMES, build_style, new_cfg, parse_prompt, size_for, summary
@@ -44,7 +45,10 @@ HELP = ("🎵 Lyric Reel Bot\n\n"
         "• clip 0:01-0:50 | clip auto 45\n• title: Full Set | artist: Dhanda | font: Anton\n"
         "• intro off, hook off, outro off, sfx off, no react\n\n"
         "📷 Send a photo to use it as background / cover art.\n"
-        "Commands: /settings /status /cancel /lyrics /history /queue /reset")
+        "🎨 /edit - AI artistic music video (paper artbook: lyrics page + painted video)\n"
+        "📤 /upload - big video upload page (up to 300 MB) for /edit\n"
+        "🌈 Themes: Spotify card · Big bold · Storyline · Player 60:9 · 3D Perspective (+ all colours & gradients)\n"
+        "Commands: /settings /status /cancel /lyrics /history /queue /reset /diag")
 
 
 # ---------- helpers ----------
@@ -74,20 +78,24 @@ def panel_kb(cfg):
     sel = lambda n: tuple(cfg["accent"]) == COLORS[n] and not cfg["accent2"]
     rows = [[Btn(e + (" ✓" if sel(n) else ""), callback_data=f"col:{n}") for e, n in PICK[:4]],
             [Btn(e + (" ✓" if sel(n) else ""), callback_data=f"col:{n}") for e, n in PICK[4:]]]
+    rows.append([Btn("🎨 All colors", callback_data="mc"), Btn("🌈 Gradients", callback_data="mgr"),
+                 Btn("✨ Motion: " + ["Off", "Low", "High"][cfg.get("mg", 2)], callback_data="mgl")])
     if cfg["theme"] == "wide":
         rows.append([Btn(ck(cfg["wide"] == "60:9") + "60:9 (fixed)", callback_data="wd:60:9"),
                      Btn(ck(cfg["wide"] == "16:9") + "16:9", callback_data="wd:16:9"),
                      Btn(ck(cfg["cover_left"]) + "Cover on left", callback_data="cvl")])
     else:
         rows.append([Btn(ck(cfg["ratio"] == r) + r, callback_data=f"rat:{r}") for r in RATIOS])
-    rows += [[Btn(ck(cfg["fps"] == f) + f"{f} fps", callback_data=f"fps:{f}") for f in (15, 24, 30)],
+    rows += [[Btn(ck(cfg["fps"] == f) + f"{f} fps", callback_data=f"fps:{f}") for f in (15, 24, 30, 60)],
              [Btn(ck(cfg["theme"] == "card") + "Spotify card", callback_data="th:card"),
               Btn(ck(cfg["theme"] == "bold") + "Big bold", callback_data="th:bold")],
              [Btn(ck(cfg["theme"] == "story") + "Storyline", callback_data="th:story"),
               Btn(ck(cfg["theme"] == "wide") + "Player 60:9", callback_data="th:wide")],
+             [Btn(ck(cfg["theme"] == "persp") + "3D Perspective (player left, lyrics right)", callback_data="th:persp")],
              [Btn(ck(cfg["hd"]) + "HD", callback_data="hd"), Btn(ck(cfg["hook"]) + "🔥 Hook", callback_data="tg:hook"),
               Btn(ck(cfg["intro"]) + "🎧 Intro", callback_data="tg:intro"), Btn(ck(cfg["outro"]) + "🎬 Outro", callback_data="tg:outro")],
              [Btn(ck(cfg["sfx"]) + "🔊 SFX", callback_data="tg:sfx"), Btn(ck(cfg["reactive"]) + "🎵 Beat", callback_data="tg:reactive")],
+             [Btn("🔊 SFX pack (AI suggests)", callback_data="sfxm")],
              [Btn("🔤 Font (AI)", callback_data="font"), Btn("✂️ Clip", callback_data="clip")],
              [Btn("👁 Preview", callback_data="prev"), Btn("▶️ Start", callback_data="go")],
              [Btn("📜 History", callback_data="hist"), Btn("🧾 Queue", callback_data="queue"), Btn("🗑 Reset", callback_data="reset")]]
@@ -183,6 +191,15 @@ async def cmd_reset(update: Update, ctx):
     await update.message.reply_text("Cleared. Send a new song anytime 🎵")
 
 
+async def cmd_diag(update: Update, ctx):
+    if not allowed(update): return
+    st = await update.message.reply_text("🩺 Checking...")
+    import selftest
+    deep = "deep" in (update.message.text or "")
+    lines = await asyncio.to_thread(selftest.run_checks, deep)
+    await st.edit_text("🩺 Diagnostics\n\n" + "\n".join(lines) + ("" if deep else "\n\nSend /diag deep to also test lyrics alignment."))
+
+
 async def cmd_stats(update: Update, ctx):
     if OWNER and update.effective_user.id == OWNER:
         u, r = history.stats()
@@ -209,6 +226,7 @@ async def cmd_history(update: Update, ctx):
 # ---------- input ----------
 async def on_audio(update: Update, ctx):
     if not allowed(update): return
+    edit_bot.drop(ctx)
     m = update.message
     f = m.audio or m.voice or m.document
     name = getattr(f, "file_name", None) or "song.ogg"
@@ -230,7 +248,7 @@ async def on_audio(update: Update, ctx):
     if dur > MAX_SONG:
         shutil.rmtree(d, ignore_errors=True)
         await status.edit_text(f"Song is {int(dur)}s; max is {MAX_SONG}s."); return
-    cfg = new_cfg(); cfg["fps"] = max(15, min(30, DEFAULT_FPS))
+    cfg = new_cfg(); cfg["fps"] = max(15, min(60, DEFAULT_FPS))
     pend = ctx.user_data.pop("pending_cfg", None)
     if pend:
         pend.pop("bg", None)
@@ -357,6 +375,8 @@ CLIP_KB = Kb([[Btn("Full song", callback_data="cl:full"), Btn("✂️ Best 30s",
 # ---------- buttons ----------
 async def on_cb(update: Update, ctx):
     q = update.callback_query
+    if q.data.startswith("ed:"):
+        return                                              # handled by /edit
     if not allowed(update):
         await q.answer(); return
     job = get_job(ctx)
@@ -385,6 +405,8 @@ async def on_cb(update: Update, ctx):
         await q.answer()
         if not e:
             return
+        if e["cfg"].get("theme") == "artbook":
+            await q.message.reply_text("That one was made with /edit - send /edit to make it again."); return
         cfg = dict(e["cfg"]); cfg["bg"] = None
         for k in ("accent", "accent2", "clip"):
             if cfg.get(k):
@@ -414,6 +436,68 @@ async def on_cb(update: Update, ctx):
         await q.answer()
         ctx.application.create_task(run_job(ctx.application, chat, uid, job, preview=(data == "prev")))
         return
+    if data == "mc":
+        await q.answer()
+        cats = list(palettes.CATEGORIES)
+        await q.message.reply_text("🎨 Pick a colour family (140+ colours - you can also type any colour name or #hex):",
+                                   reply_markup=Kb([[Btn(c, callback_data=f"cc:{c}:0") for c in cats[i:i + 2]] for i in range(0, len(cats), 2)] +
+                                                   [[Btn("⬅️ Back", callback_data="panel")]]))
+        return
+    if data.startswith("cc:"):
+        _, cat, pg = data.split(":")
+        allc = palettes.all_colors()
+        names = [n for n in dict.fromkeys(palettes.CATEGORIES[cat].split()) if n in allc]
+        pg = int(pg); chunk = names[pg * 12:(pg + 1) * 12]
+        await q.answer()
+        im = await asyncio.to_thread(palettes.color_sheet, chunk)
+        b = io.BytesIO(); im.save(b, "JPEG", quality=90); b.seek(0)
+        rows = [[Btn(n, callback_data=f"cp:{n}") for n in chunk[i:i + 3]] for i in range(0, len(chunk), 3)]
+        nav = ([Btn("◀️", callback_data=f"cc:{cat}:{pg - 1}")] if pg > 0 else []) + ([Btn("▶️", callback_data=f"cc:{cat}:{pg + 1}")] if (pg + 1) * 12 < len(names) else [])
+        await ctx.bot.send_photo(chat, b, caption=f"{cat} - tap a colour", reply_markup=Kb(rows + [nav + [Btn("🎨 Families", callback_data="mc"), Btn("⬅️ Back", callback_data="panel")]]))
+        return
+    if data.startswith("cp:"):
+        rgb = palettes.all_colors().get(data[3:])
+        if rgb:
+            cfg["accent"], cfg["accent2"], cfg["grad"] = rgb, None, None
+        await q.answer(data[3:]); await show_panel(ctx.bot, chat, job); return
+    if data == "mgr" or data.startswith("gr:"):
+        pg = 0 if data == "mgr" else int(data[3:])
+        keys = list(palettes.GRADIENTS)
+        chunk = keys[pg * 8:(pg + 1) * 8]
+        await q.answer()
+        im = await asyncio.to_thread(palettes.gradient_sheet, chunk)
+        b = io.BytesIO(); im.save(b, "JPEG", quality=90); b.seek(0)
+        rows = [[Btn(f"{i + 1}. {palettes.GRADIENTS[k][0]}", callback_data=f"gp:{k}")] for i, k in enumerate(chunk)]
+        nav = ([Btn("◀️", callback_data=f"gr:{pg - 1}")] if pg > 0 else []) + ([Btn("▶️", callback_data=f"gr:{pg + 1}")] if (pg + 1) * 8 < len(keys) else [])
+        await ctx.bot.send_photo(chat, b, caption=f"🌈 Gradients ({len(keys)}) - page {pg + 1}/{(len(keys) + 7) // 8}. You can also type e.g. 'royal purple' or 'black to purple'.",
+                                 reply_markup=Kb(rows + [nav + [Btn("🚫 No gradient", callback_data="gp:none"), Btn("⬅️ Back", callback_data="panel")]]))
+        return
+    if data.startswith("gp:"):
+        k = data[3:]
+        cfg["grad"] = k if k in palettes.GRADIENTS else None
+        if cfg["grad"]:
+            cfg["accent2"] = None
+        await q.answer("Gradient set" if cfg["grad"] else "Gradient cleared"); await show_panel(ctx.bot, chat, job); return
+    if data == "sfxm":
+        if not job.get("lyrics"):
+            await q.answer("Send the lyrics first.", show_alert=True); return
+        await q.answer()
+        job["running"] = True
+        try:
+            if job.get("feats") is None:
+                job["feats"] = await asyncio.to_thread(analyze_audio, job["audio"], True)
+            vb = (await asyncio.to_thread(vibe_from, job["feats"], job["lyrics"]))["vibes"]
+            txt, kb = sfx_ui.menu(cfg, vb, "sp", "panel")
+            await q.message.reply_text(txt, reply_markup=kb)
+        finally:
+            job["running"] = False
+        return
+    if data.startswith("spp:"):
+        await q.answer("Making preview...")
+        await sfx_ui.send_demo(ctx.bot, chat, data[4:]); return
+    if data.startswith("sp:"):
+        cfg["sfx_pack"] = data[3:]; cfg["sfx"] = data[3:] != "none"
+        await q.answer("SFX pack set"); await show_panel(ctx.bot, chat, job); return
     if data == "font":
         if not job.get("lyrics"):
             await q.answer("Send the lyrics first.", show_alert=True); return
@@ -459,7 +543,11 @@ async def on_cb(update: Update, ctx):
     elif kind == "wd": cfg["wide"] = val
     elif kind == "cvl": cfg["cover_left"] = not cfg["cover_left"]
     elif kind == "fps": cfg["fps"] = int(val)
-    elif kind == "th": cfg["theme"] = val
+    elif kind == "th":
+        cfg["theme"] = val
+        if val == "persp" and cfg["ratio"] == "9:16":
+            cfg["ratio"] = "16:9"
+    elif kind == "mgl": cfg["mg"] = (cfg.get("mg", 2) + 1) % 3
     elif kind == "hd": cfg["hd"] = not cfg["hd"]
     elif kind == "tg": cfg[val] = not cfg[val]
     await q.answer()
@@ -470,7 +558,12 @@ async def on_cb(update: Update, ctx):
 
 
 # ---------- queue ----------
-async def wait_turn(job, status):
+def release():
+    RUNNING[0] = None
+
+
+async def wait_turn(job, status, kb=None):
+    kb = kb or CANCEL_KB
     WAITING.append(job)
     try:
         last = None
@@ -480,7 +573,7 @@ async def wait_turn(job, status):
             pos = WAITING.index(job) + (1 if RUNNING[0] else 0)
             if pos != last:
                 last = pos
-                await safe_edit(status, f"🧾 In queue - position {pos}\nI'll start automatically when it's your turn.", CANCEL_KB)
+                await safe_edit(status, f"🧾 In queue - position {pos}\nI'll start automatically when it's your turn.", kb)
             await asyncio.sleep(1.5)
         RUNNING[0] = job
     finally:
@@ -586,7 +679,7 @@ async def run_job(app, chat_id, user_id, job, preview=False):
                                     "Pick SD / 24fps or set a shorter clip, then Start again.", None)
             await show_panel(bot, chat_id, job); return
         await safe_edit(status, "📤 Uploading...", None)
-        cap = "✅ Word-synced" if job.get("mode") == "aligned" else "⚠️ Auto-sync failed, lines spread evenly (try vocals-only audio)"
+        cap = "✅ Word-synced" if job.get("mode") == "aligned" else f"⚠️ Auto-sync failed: {(align_mod.LAST_ERROR or 'unknown')[:150]} - lines spread evenly"
         w, h = style.size
         with open(out, "rb") as fh:
             msg = await bot.send_video(chat_id, fh, caption=cap, width=w, height=h, supports_streaming=True,
@@ -618,13 +711,81 @@ async def run_job(app, chat_id, user_id, job, preview=False):
 
 
 # ---------- app ----------
+UP_TOK, UP_FILES, UP_STATE = {}, {}, {}
+MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "300"))
+UP_HTML = """<!doctype html><html><head><meta name=viewport content="width=device-width,initial-scale=1"><title>Upload</title>
+<style>body{font-family:sans-serif;background:#111;color:#eee;padding:24px;max-width:560px;margin:auto}
+button,input{font-size:18px;margin:10px 0}progress{width:100%;height:22px}</style></head><body>
+<h2>📤 Upload your video</h2><p>Up to __MB__ MB. When it finishes the bot messages you on Telegram.</p>
+<input type=file id=f accept="video/*"><br><button onclick="up()">Upload</button><br>
+<progress id=p value=0 max=100></progress><div id=s></div>
+<script>function up(){var f=document.getElementById('f').files[0];if(!f)return;var x=new XMLHttpRequest();
+x.open('POST','/upload?t=__T__&name='+encodeURIComponent(f.name));
+x.upload.onprogress=function(e){p.value=e.loaded/e.total*100;s.innerText=Math.round(e.loaded/1048576)+' / '+Math.round(e.total/1048576)+' MB'};
+x.onload=function(){s.innerText=x.status==200?'✅ Done - go back to Telegram':'❌ '+x.responseText};x.send(f)}</script></body></html>"""
+
+
+def public_url():
+    name, port = os.getenv("CODESPACE_NAME"), os.getenv("PORT", "8080")
+    dom = os.getenv("GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN", "app.github.dev")
+    return f"https://{name}-{port}.{dom}" if name else f"http://localhost:{port}"
+
+
+async def up_page(request):
+    t = request.query.get("t", "")
+    if t not in UP_TOK or UP_TOK[t]["exp"] < time.time():
+        return web.Response(text="Link expired - send /upload to the bot again.", status=403)
+    return web.Response(text=UP_HTML.replace("__T__", t).replace("__MB__", str(MAX_UPLOAD_MB)), content_type="text/html")
+
+
+async def up_post(request):
+    t = request.query.get("t", "")
+    info = UP_TOK.get(t)
+    if not info or info["exp"] < time.time():
+        return web.Response(text="expired", status=403)
+    name = re.sub(r"[^\w.\- ()]", "_", os.path.basename(request.query.get("name", "video.mp4")))[:120] or "video.mp4"
+    if Path(name).suffix.lower() not in edit_bot.VIDEO_EXT:
+        return web.Response(text="only video files (mp4, mov, mkv, webm, avi)", status=400)
+    os.makedirs(edit_bot.INBOX, exist_ok=True)
+    dest = os.path.join(edit_bot.INBOX, name)
+    if os.path.exists(dest):
+        dest = os.path.join(edit_bot.INBOX, f"{Path(name).stem}_{uuid.uuid4().hex[:4]}{Path(name).suffix}")
+    limit, size = MAX_UPLOAD_MB * 1024 * 1024, 0
+    with open(dest, "wb") as f:
+        async for chunk in request.content.iter_chunked(1 << 20):
+            size += len(chunk)
+            if size > limit:
+                f.close(); os.remove(dest)
+                return web.Response(text=f"too big (max {MAX_UPLOAD_MB} MB)", status=413)
+            f.write(chunk)
+    fid = uuid.uuid4().hex[:8]
+    UP_FILES[fid] = os.path.basename(dest)
+    bot = UP_STATE.get("bot")
+    if bot:
+        asyncio.create_task(bot.send_message(info["chat"], f"✅ Uploaded {os.path.basename(dest)} ({size / 1e6:.0f} MB)",
+                                             reply_markup=Kb([[Btn("🎨 Use in /edit", callback_data=f"ed:use:{fid}")]])))
+    return web.json_response({"ok": True, "mb": round(size / 1e6, 1)})
+
+
+async def cmd_upload(update: Update, ctx):
+    if not allowed(update): return
+    tok = secrets.token_urlsafe(9)
+    UP_TOK[tok] = dict(chat=update.effective_chat.id, uid=update.effective_user.id, exp=time.time() + 3 * 3600)
+    await update.message.reply_text(
+        f"📤 Upload page (up to {MAX_UPLOAD_MB} MB, valid 3 hours):\n{public_url()}/upload?t={tok}\n\n"
+        f"In Codespaces: if the page does not open, go to the PORTS tab, find port {os.getenv('PORT', '8080')} and set Visibility to Public.\n"
+        "When the upload finishes I will message you with a 'Use in /edit' button.")
+
+
 async def health(_):
     return web.Response(text="ok")
 
 
 async def post_init(app):
     log.info("ffmpeg: %s | fonts: %d", ffmpeg_exe(), len(fontlib.library()))
+    UP_STATE["bot"] = app.bot
     web_app = web.Application(); web_app.router.add_get("/", health)
+    web_app.router.add_get("/upload", up_page); web_app.router.add_post("/upload", up_post)
     runner = web.AppRunner(web_app); await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "8080"))).start()
 
@@ -634,13 +795,16 @@ def main():
            .read_timeout(60).write_timeout(300).connect_timeout(30).build())
     for name, fn in (("start", cmd_start), ("help", cmd_start), ("settings", cmd_settings), ("lyrics", cmd_lyrics),
                      ("cancel", cmd_cancel), ("status", cmd_status), ("reset", cmd_reset), ("history", cmd_history),
-                     ("queue", cmd_queue), ("stats", cmd_stats)):
+                     ("queue", cmd_queue), ("stats", cmd_stats), ("diag", cmd_diag), ("upload", cmd_upload)):
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CallbackQueryHandler(on_cb))
     app.add_handler(MessageHandler(filters.AUDIO | filters.VOICE, on_audio))
     app.add_handler(MessageHandler(filters.Document.ALL, on_document))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    edit_bot.register(app, dict(allowed=allowed, safe_edit=safe_edit, bar=bar, wait_turn=wait_turn, release=release,
+                                MAX_SECONDS=MAX_SECONDS, send_history=send_history, UP_FILES=UP_FILES))
+    asyncio.set_event_loop(asyncio.new_event_loop())        # Python 3.12+/3.14: run_polling needs a current loop
     app.run_polling(drop_pending_updates=True)
 
 

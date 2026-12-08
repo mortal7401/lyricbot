@@ -3,3 +3,7 @@ venv/
 __pycache__/
 *.mp4
 data/
+inbox/*.mp4
+inbox/*.mov
+inbox/*.mkv
+inbox/*.webm

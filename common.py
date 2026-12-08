@@ -31,7 +31,10 @@ class Style:
     intro: bool = True           # headphone intro
     hook: bool = True            # hook teaser before the intro
     sfx: bool = True             # whoosh / impact on the intro
+    sfx_pack: str = "auto"       # auto = AI picks by the song's vibe
     reactive: bool = True
+    grad: tuple = None           # gradient stops (top -> bottom) or None
+    mg: int = 2                  # motion-graphics level 0 off / 1 low / 2 high
     outro: bool = True
     font: str = "auto"
     wide: str = "60:9"           # player theme only: "60:9" or "16:9"
@@ -50,6 +53,29 @@ def ffmpeg_exe():
         return p
     import imageio_ffmpeg
     return imageio_ffmpeg.get_ffmpeg_exe()
+
+
+def _ensure_ffmpeg():
+    """Make a plain `ffmpeg` command available even when the machine has none."""
+    if shutil.which("ffmpeg"):
+        return
+    try:
+        import imageio_ffmpeg, pathlib, tempfile
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        d = pathlib.Path(tempfile.gettempdir()) / "lyricbot_ffbin"
+        d.mkdir(exist_ok=True)
+        link = d / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+        if not link.exists():
+            try:
+                link.symlink_to(exe)
+            except Exception:
+                shutil.copy(exe, link)
+        os.environ["PATH"] = str(d) + os.pathsep + os.environ.get("PATH", "")
+    except Exception:
+        pass
+
+
+_ensure_ffmpeg()
 
 
 def audio_duration(path):

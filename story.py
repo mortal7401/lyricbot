@@ -11,9 +11,9 @@ class Story:
     def __init__(self, sc):
         self.sc = sc
         W, H, base = sc.W, sc.H, sc.base
-        self.fs = int(base * 0.068)
+        self.fs = int(base * 0.068 * getattr(sc, 'fscale', 1.0))
         self.font = load_hand(self.fs)
-        self.lh = int(self.fs * 1.55)
+        self.lh = int(self.fs * 1.55 * getattr(sc, 'lscale', 1.0))
         self.left, self.textw, self.top = W * 0.15, W * 0.78, H * 0.13
         self.ink = (28, 30, 50)
         self.red = mix(sc.acc, (0, 0, 0), 0.12)
@@ -36,14 +36,15 @@ class Story:
         low = np.array(Image.fromarray((rng.rand(H // 9 + 1, W // 9 + 1) * 255).astype(np.uint8))
                        .resize((W, H), Image.BICUBIC)).astype(np.float32) - 128
         fine = rng.randn(H, W).astype(np.float32)
-        arr = np.array((245, 239, 226), np.float32) + (low * 0.06 + fine * 2.0)[..., None]
+        arr = np.array(getattr(self.sc, 'paper_rgb', (245, 239, 226)), np.float32) + (low * 0.06 + fine * 2.0)[..., None]
         img = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), "RGB")
         d = ImageDraw.Draw(img)
-        y = self.top + self.lh
-        while y < H * 0.97:
-            d.line((0, y, W, y), fill=(198, 212, 230), width=max(1, int(base * 0.0022)))
-            y += self.lh
-        d.line((W * 0.105, 0, W * 0.105, H), fill=(226, 150, 150), width=max(2, int(base * 0.003)))
+        if getattr(self.sc, 'ruled', True):
+            y = self.top + self.lh
+            while y < H * 0.97:
+                d.line((0, y, W, y), fill=(198, 212, 230), width=max(1, int(base * 0.0022)))
+                y += self.lh
+            d.line((W * 0.105, 0, W * 0.105, H), fill=(226, 150, 150), width=max(2, int(base * 0.003)))
         ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         od = ImageDraw.Draw(ov)
         cx, cy, r = W * 0.82, H * 0.88, base * 0.09        # coffee ring
@@ -178,6 +179,9 @@ class Story:
     def _compose(self, img, ink, red, dl):
         if dl is not None:
             red = ImageChops.lighter(red, dl.reduce(2))
+        al = getattr(self.sc, 'ink_alpha', 1.0)
+        if al < 0.99:
+            ink = ink.point(lambda v: int(v * al))
         ink = ImageChops.multiply(ink, self.inktex)
         red = ImageChops.multiply(red, self.inktex)
         sh = ImageChops.offset(ink, 2, 3).point(lambda v: int(v * 0.25))
@@ -197,8 +201,9 @@ class Story:
             title = (sc.s.title or "").split()[:4]
             if title:
                 by = self.top + self.lh * 1.35
-                pen = self.write_words(ink, title, ts, 0.1, 0.35, 0, by, 1.35, "left", self.left)
-                tw = sum(self.hmask(w, 1.35)[1] for w in title) + len(title) * self.fs * 0.38
+                hs = min(1.35, self.textw / max(1.0, sum(self.hmask(w, 1.0)[1] for w in title) + len(title) * self.fs * 0.3))
+                pen = self.write_words(ink, title, ts, 0.1, 0.35, 0, by, hs, "left", self.left)
+                tw = sum(self.hmask(w, hs)[1] for w in title) + len(title) * self.fs * 0.38
                 tp = (ts - (0.1 + 0.35 * len(title))) / 0.5
                 if tp > 0:
                     self.stroke(dd, [[(k / 20 * tw, math.sin(k * 0.9) * 3) for k in range(21)]],
@@ -216,7 +221,7 @@ class Story:
                     if t < s:
                         continue
                     mr, wl = self.hmask(w)
-                    f = (t - s) / max(0.1, min(0.45, e - s))
+                    f = (t - s) * getattr(sc, 'anim_speed', 1.0) / max(0.1, min(0.45, e - s))
                     cxw = self.left + x + wl / 2
                     by = base_y + math.sin(sum(map(ord, w)) * 1.7) * self.fs * 0.05
                     lft, top = int(cxw - mr.width / 2), int(by - 0.72 * mr.height)
@@ -281,8 +286,7 @@ class Story:
             img.paste(sh, (px + 10, py + 12), sh)
             img.paste(self.pen, (px, py), self.pen)
 
-    def frame(self, t, ts, n=0):
-        sc = self.sc
+    def raw_frame(self, t, ts):
         k = max([i for i, p in enumerate(self.pages) if p["t0"] <= t] or [0])
         img, pen = self.page_img(self.pages[k], t, ts)
         since = t - self.pages[k]["t0"]
@@ -290,9 +294,14 @@ class Story:
             old, _ = self.page_img(self.pages[k - 1], self.pages[k]["t0"], ts)
             img = self.turn(old, img, since / 0.55); pen = None
         self._decor(img, t, pen)
+        return img
+
+    def frame(self, t, ts, n=0):
+        sc = self.sc
+        img = self.raw_frame(t, ts)
         z = 1.02 + 0.012 * math.sin(t * 0.35)
         img = sc.fx.camera(img, z, math.sin(t * 0.23) * sc.base * 0.006, math.cos(t * 0.19) * sc.base * 0.006,
-                           math.sin(t * 0.3) * 0.003, (232, 226, 212))
+                           0.0, (232, 226, 212))
         return sc.fx.post(img, n=n, vig=0.28)
 
     def intro(self, t, dur):

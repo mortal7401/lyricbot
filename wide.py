@@ -5,6 +5,7 @@ import math
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps
 
+import palettes
 from analysis import NB
 from common import ease, font_for, glow_sprite, load_display, load_font, mix, mmss, wrap_line
 
@@ -34,6 +35,7 @@ class Wide:
         halo = Image.new("L", (W, H), 0)
         ImageDraw.Draw(halo).rounded_rectangle((self.px, self.py, self.px + S, self.py + S), int(S * 0.05), fill=255)
         self.halo = halo.resize((W // 4, H // 4)).filter(ImageFilter.GaussianBlur(S * 0.07 / 4)).resize((W, H), Image.BILINEAR)
+        self.halo_lv = [self.halo.point(lambda v, a=a: int(v * a)) for a in np.linspace(0.38, 0.88, 6)]
         self.lay_cache = {}
 
     # ---------- assets
@@ -53,7 +55,10 @@ class Wide:
                 arr += g[..., None] * np.array(sc.acc if k % 2 == 0 else sc.acc2, np.float32) * 0.9
             im = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8))
         sm = im.resize((max(8, W // 10), max(8, H // 10)), Image.BILINEAR).filter(ImageFilter.GaussianBlur(4)).resize((W, H), Image.BICUBIC)
-        sm = Image.blend(sm, Image.new("RGB", (W, H), sc.acc), 0.36)       # colour effect in the chosen colour
+        if sc.s.grad:
+            sm = Image.blend(sm, palettes.gradient_image(W, H, list(sc.s.grad)), 0.5)
+        else:
+            sm = Image.blend(sm, Image.new("RGB", (W, H), sc.acc), 0.36)       # colour effect in the chosen colour
         return Image.blend(sm, Image.new("RGB", (W, H), (0, 0, 0)), 0.40)
 
     def _card_assets(self):
@@ -236,22 +241,24 @@ class Wide:
         sw = self.sweep
         sx = (t * W * 0.11) % (W * 1.5) - W * 0.4
         img.paste(sc.acc_light, (int(sx), int(H / 2 - sw.height / 2), int(sx) + sw.width, int(H / 2 - sw.height / 2) + sw.height), sw)
+        sc.mg.draw(img, t, ev, kick, sc.beat_times, sc.beat_str, sc.s.mg, center=(W / 2, H / 2))
         # spectrum wings
         b = sc.bands_at(t)
         wing = self.px - int(W * 0.02)
         if wing > H * 0.3:
-            ov = Image.new("RGBA", (W, H), (0, 0, 0, 0)); od = ImageDraw.Draw(ov)
             nb = max(14, int((wing - W * 0.04) / (H * 0.07)))
             gapx = 3
             bw = (wing - W * 0.04 - gapx * nb) / nb
-            for k in range(nb):
-                hh = max(4, float(b[min(NB - 1, int(k * NB / nb))]) * H * 0.42)
-                for sx_, xx in ((1, W * 0.04 + k * (bw + gapx)), (-1, self.px + self.S + W * 0.02 + (nb - 1 - k) * (bw + gapx))):
+            for side in (0, 1):
+                x_off = int(W * 0.04) if side == 0 else self.px + self.S + int(W * 0.02)
+                ov = Image.new("RGBA", (wing, H), (0, 0, 0, 0)); od = ImageDraw.Draw(ov)
+                for k in range(nb):
+                    hh = max(4, float(b[min(NB - 1, int(k * NB / nb))]) * H * 0.42)
+                    xx = k * (bw + gapx) if side == 0 else (nb - 1 - k) * (bw + gapx)
                     od.rounded_rectangle((xx, H / 2 - hh / 2, xx + bw, H / 2 + hh / 2), bw / 2, fill=sc.acc_light + (150,))
-            img.paste(ov, (0, 0), ov)
+                img.paste(ov, (x_off, 0), ov)
         sc.bold.rings(img, t, self.rst, hype, 0.5)
-        hv = self.halo.point(lambda v, a=0.38 + 0.5 * ev: int(v * a))
-        img.paste(sc.acc, (0, 0), hv)
+        img.paste(sc.acc, (0, 0), self.halo_lv[min(5, int(ev * 5.99))])
         # player
         sh = self.shadow
         img.paste((0, 0, 0), (self.px - 40, self.py - 40 + int(self.S * 0.03), self.px - 40 + sh.width, self.py - 40 + int(self.S * 0.03) + sh.height), sh)

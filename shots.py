@@ -8,6 +8,7 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter
 from analysis import NB
 from common import ease, font_for, load_display, mix, wrap_line
 from icons import icon
+import palettes
 
 TYPES = ["stack", "split", "marquee", "slam", "tunnel", "wave", "slit", "orbit", "mirror", "scatter"]
 TRANS = ["flash", "glitch", "whip", "zoom", "invert", "burst"]
@@ -83,15 +84,19 @@ class Bold:
         self.bgs = {"dark": sc.bg, "black": Image.new("RGB", (W, H), (5, 5, 7)),
                     "color": self._grad(acc, c2), "light": self._grad((246, 246, 242), (224, 224, 220))}
         self.fill = {"dark": (10, 10, 12), "black": (5, 5, 7), "color": acc, "light": (240, 240, 236)}
+        if sc.s.grad:
+            lg = palettes.lift(list(sc.s.grad))
+            self.bgs["color"] = palettes.gradient_image(W, H, lg)
+            self.fill["color"] = lg[0]
         self._tinted = {}
         D = int(math.hypot(W, H)) + 4
-        rays = Image.new("RGBA", (D, D), (0, 0, 0, 0))
+        rays = Image.new("L", (D, D), 0)
         rd = ImageDraw.Draw(rays)
         for k in range(0, 24, 2):
             a0, a1 = math.radians(k * 15), math.radians(k * 15 + 7.5)
             rd.polygon([(D / 2, D / 2), (D / 2 + D * math.cos(a0), D / 2 + D * math.sin(a0)),
-                        (D / 2 + D * math.cos(a1), D / 2 + D * math.sin(a1))], fill=(255, 255, 255, 40))
-        self.rays, self.D = rays, D
+                        (D / 2 + D * math.cos(a1), D / 2 + D * math.sin(a1))], fill=40)
+        self.rays, self.D, self.ray_cache = rays, D, {}
         self.mc, self.blocks, self.neon_cache = {}, {}, {}
 
     def _grad(self, a, b):
@@ -457,10 +462,14 @@ class Bold:
         if sname in ("dark", "black"):
             sc._particles(img, t, ev)
         elif sname == "color":
-            r = self.rays.rotate(t * 6, resample=Image.BILINEAR)
-            ox, oy = (self.D - W) // 2, (self.D - H) // 2
-            r = r.crop((ox, oy, ox + W, oy + H))
-            img.paste(r, (0, 0), r)
+            k = int((t * 6) % 30)                      # wedge pattern repeats every 30 deg -> cache 30 crops
+            r = self.ray_cache.get(k)
+            if r is None:
+                ox, oy = (self.D - W) // 2, (self.D - H) // 2
+                r = self.ray_cache[k] = self.rays.rotate(k, resample=Image.BILINEAR).crop((ox, oy, ox + W, oy + H))
+            img.paste((255, 255, 255), (0, 0), r)
+        sc.mg.draw(img, t, ev, kick, sc.beat_times, sc.beat_str, sc.s.mg, colors=[st["hi"], st["ring"], mix(st["hi"], (255, 255, 255), 0.4)],
+                   strength=0.55 if sname == "light" else 1.0)
         if pl["kw"] and not gap:
             self.neon(img, pl["kw"], st["hi"], kick)
         layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
